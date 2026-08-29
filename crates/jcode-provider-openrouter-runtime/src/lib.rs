@@ -2050,7 +2050,39 @@ impl OpenRouterProvider {
 
     /// Parse provider routing configuration from environment variables
     fn parse_provider_routing() -> ProviderRouting {
-        jcode_provider_openrouter::parse_provider_routing_from_env()
+        // Start from config.toml ([provider] openrouter_* fields) so routing is
+        // configurable without daemon env gymnastics, then overlay env values
+        // (they win, matching the max_retries/stream_idle_timeout convention).
+        let cfg = jcode_base::config::config();
+        let pc = &cfg.provider;
+        let mut routing = ProviderRouting {
+            order: pc.openrouter_provider.clone(),
+            allow_fallbacks: !pc.openrouter_no_fallback.unwrap_or(false),
+            sort: pc.openrouter_sort.clone(),
+            preferred_min_throughput: None,
+            preferred_max_latency: None,
+            max_price: pc.openrouter_max_price,
+            require_parameters: None,
+            quantizations: pc.openrouter_quantizations.clone(),
+        };
+
+        let env = jcode_provider_openrouter::parse_provider_routing_from_env();
+        if env.order.is_some() {
+            routing.order = env.order;
+        }
+        if env.sort.is_some() {
+            routing.sort = env.sort;
+        }
+        if env.max_price.is_some() {
+            routing.max_price = env.max_price;
+        }
+        if env.quantizations.is_some() {
+            routing.quantizations = env.quantizations;
+        }
+        if !env.allow_fallbacks {
+            routing.allow_fallbacks = false;
+        }
+        routing
     }
 
     fn set_explicit_pin(&self, model: &str, provider: ParsedProvider) {

@@ -1243,6 +1243,20 @@ pub struct ProviderConfig {
     /// "openai-compatible:myprofile", ...), or openai-compatible profile ids
     /// ("myprofile"). The active model's routes always stay visible.
     pub model_picker_providers: Option<Vec<String>>,
+    /// OpenRouter provider routing: sort endpoints by this metric
+    /// ("price" | "throughput" | "latency").
+    pub openrouter_sort: Option<String>,
+    /// OpenRouter provider routing: hard cap on the per-token request price.
+    pub openrouter_max_price: Option<f64>,
+    /// OpenRouter provider routing: only route to these quantization levels
+    /// (e.g. ["int4", "int8"]).
+    pub openrouter_quantizations: Option<Vec<String>>,
+    /// OpenRouter provider routing: provider order (equivalent to
+    /// `JCODE_OPENROUTER_PROVIDER`).
+    pub openrouter_provider: Option<Vec<String>>,
+    /// OpenRouter provider routing: disable provider fallbacks when true
+    /// (equivalent to `JCODE_OPENROUTER_NO_FALLBACK`).
+    pub openrouter_no_fallback: Option<bool>,
     /// Max seconds to wait for streaming data before timing out a request with
     /// no data received. Base budget only: high reasoning efforts scale it up
     /// automatically (see `jcode_base::provider::stream_idle_timeout_for_effort`).
@@ -1272,6 +1286,11 @@ impl Default for ProviderConfig {
             same_provider_account_failover: true,
             copilot_premium: None,
             model_picker_providers: None,
+            openrouter_sort: None,
+            openrouter_max_price: None,
+            openrouter_quantizations: None,
+            openrouter_provider: None,
+            openrouter_no_fallback: None,
             stream_idle_timeout_secs: 180,
             max_retries: 8,
             retry_backoff_cap_secs: 30,
