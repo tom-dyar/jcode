@@ -481,6 +481,64 @@ fn direct_deepseek_profile_omits_image_url_parts() {
     );
 }
 
+#[test]
+fn provider_routing_serializes_sort_max_price_and_quantizations() {
+    let (api_base, request_rx) = spawn_single_response_chat_server();
+    let provider = OpenRouterProvider {
+        api_base,
+        supports_model_catalog: false,
+        provider_routing: Arc::new(RwLock::new(ProviderRouting {
+            order: Some(vec!["DeepSeek".to_string()]),
+            sort: Some("price".to_string()),
+            max_price: Some(0.66),
+            quantizations: Some(vec!["int4".to_string(), "int8".to_string()]),
+            ..Default::default()
+        })),
+        ..make_provider()
+    };
+    let messages = vec![Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "hi".to_string(),
+            cache_control: None,
+        }],
+        timestamp: None,
+        tool_duration_ms: None,
+    }];
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let mut stream = provider
+            .complete(&messages, &[], "", None)
+            .await
+            .expect("fake chat request should start");
+        while let Some(event) = stream.next().await {
+            if event.is_err() {
+                break;
+            }
+        }
+    });
+
+    let request = request_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("capture fake provider request");
+    assert!(
+        request.contains(r#""sort":"price""#),
+        "provider object should carry sort=price: {request}"
+    );
+    assert!(
+        request.contains(r#""max_price":0.66"#),
+        "provider object should carry max_price: {request}"
+    );
+    assert!(
+        request.contains(r#""quantizations":["int4","int8"]"#),
+        "provider object should carry quantizations: {request}"
+    );
+}
+
 /// Extract the JSON request body from a captured raw HTTP request.
 fn parse_captured_request_body(request: &str) -> serde_json::Value {
     let body = request
