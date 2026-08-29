@@ -32,7 +32,7 @@ pub(super) async fn run_stream_with_retries(
     api_base: String,
     auth: ProviderAuth,
     send_openrouter_headers: bool,
-    request: Value,
+    mut request: Value,
     tx: mpsc::Sender<Result<StreamEvent>>,
     provider_pin: Arc<Mutex<Option<ProviderPin>>>,
     model: String,
@@ -43,8 +43,10 @@ pub(super) async fn run_stream_with_retries(
     let max_retries = config.provider.max_retries.max(1);
     let retry_backoff_cap =
         std::time::Duration::from_secs(config.provider.retry_backoff_cap_secs.max(1));
+    let mut image_fallback_used = false;
+    let mut attempt = 0;
 
-    for attempt in 0..max_retries {
+    while attempt < max_retries {
         if attempt > 0 {
             let delay = jcode_provider_core::retry_after::retry_delay(
                 attempt,
@@ -108,6 +110,17 @@ pub(super) async fn run_stream_with_retries(
                 // Full anyhow chain ({:#}) so a `.context(...)`-wrapped transport
                 // cause (e.g. TLS BadRecordMac) is visible to the classifier.
                 let error_str = format!("{e:#}").to_lowercase();
+                if !saw_output
+                    && !image_fallback_used
+                    && is_unsupported_image_input_error(&error_str)
+                    && replace_images_with_omission_markers(&mut request)
+                {
+                    image_fallback_used = true;
+                    jcode_base::logging::warn(
+                        "Selected model rejected image input; retrying once with images omitted",
+                    );
+                    continue;
+                }
                 if is_retryable_error(&error_str) && attempt + 1 < max_retries {
                     if saw_output {
                         // Partial output already reached the consumer; tell it
@@ -131,6 +144,7 @@ pub(super) async fn run_stream_with_retries(
                     }
                     next_retry_delay = jcode_provider_core::retry_after::retry_after_from_error(&e);
                     last_error = Some(e);
+                    attempt += 1;
                     continue;
                 }
 
@@ -149,6 +163,42 @@ pub(super) async fn run_stream_with_retries(
             )))
             .await;
     }
+}
+
+fn is_unsupported_image_input_error(error: &str) -> bool {
+    let mentions_image = error.contains("image") || error.contains("vision");
+    mentions_image
+        && (error.contains("does not support")
+            || error.contains("doesn't support")
+            || error.contains("not support")
+            || error.contains("unsupported")
+            || error.contains("text-only")
+            || error.contains("text only")
+            || error.contains("no endpoints found"))
+}
+
+/// Rewrite OpenAI-compatible `image_url` content parts in-place while preserving
+/// message ordering and surrounding text. Returns whether any image was found.
+fn replace_images_with_omission_markers(request: &mut Value) -> bool {
+    let Some(messages) = request.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for message in messages {
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts {
+            if part.get("type").and_then(Value::as_str) == Some("image_url") {
+                *part = serde_json::json!({
+                    "type": "text",
+                    "text": "[Image omitted: the selected model does not support image input]"
+                });
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 #[expect(
@@ -395,5 +445,33 @@ mod tests {
         assert!(is_retryable_error(
             "chat request failed\n  status: 429 unknown\n  response: {}"
         ));
+    }
+
+    #[test]
+    fn openrouter_no_image_endpoint_error_triggers_fallback() {
+        let err = r#"status: 404 Not Found
+response: {"error":{"message":"No endpoints found that support image input","code":404}}"#;
+        assert!(is_unsupported_image_input_error(&err.to_ascii_lowercase()));
+    }
+
+    #[test]
+    fn image_fallback_preserves_text_and_removes_image_urls() {
+        let mut request = serde_json::json!({
+            "model": "aion-labs/aion-3.0",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe this"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}
+                ]
+            }]
+        });
+
+        assert!(replace_images_with_omission_markers(&mut request));
+        let encoded = request.to_string();
+        assert!(encoded.contains("describe this"));
+        assert!(encoded.contains("Image omitted"));
+        assert!(!encoded.contains("image_url"));
+        assert!(!replace_images_with_omission_markers(&mut request));
     }
 }

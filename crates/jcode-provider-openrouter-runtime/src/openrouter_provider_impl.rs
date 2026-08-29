@@ -369,9 +369,18 @@ impl Provider for OpenRouterProvider {
         // document image content support on /v1/chat/completions. We already
         // serialize image blocks using OpenAI's image_url content-part shape in
         // complete(), so advertise support for direct compatibility profiles.
-        // Keep the legacy OpenRouter aggregator behavior unchanged here because
-        // image availability is model/provider-route dependent there.
-        !self.supports_provider_features
+        //
+        // For the real OpenRouter aggregator, image availability is genuinely
+        // model/provider-route dependent, but most catalog entries never carry
+        // an explicit `input: [..., "image"]` tag, which made the previous
+        // hardcoded `false` fallback block image paste for every OpenRouter
+        // model regardless of whether the currently selected model actually
+        // supports vision. Advertise support optimistically here instead:
+        // Jcode still serializes the image_url content part the same way, and
+        // OpenRouter/the upstream model will reject the request per-model if
+        // it truly cannot accept images, rather than Jcode silently dropping
+        // the attachment client-side before the call is ever made.
+        true
     }
 
     fn set_model(&self, model: &str) -> Result<()> {
