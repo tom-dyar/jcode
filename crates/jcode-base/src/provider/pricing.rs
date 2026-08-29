@@ -135,9 +135,19 @@ pub(crate) fn openrouter_route_pricing(
     model: &str,
     provider: &str,
 ) -> Option<RouteCheapnessEstimate> {
+    // A model spec may carry an explicit endpoint pin, e.g.
+    // `deepseek/deepseek-v4-pro-0813@Sail Research`. The cache filenames and
+    // catalog keys use the bare model id only, so bake the pin off before every
+    // lookup below, and let it select the exact endpoint's pricing instead of
+    // the auto route's first endpoint when it matches.
+    let (bare_model, pinned) = openrouter::parse_model_spec(model);
+    let model = bare_model.as_str();
+    let pinned_provider = pinned.as_ref().map(|p| p.name.as_str());
+    let effective_provider = pinned_provider.unwrap_or(provider);
+
     let cache = openrouter::load_endpoints_disk_cache_public(model);
     if let Some((endpoints, _)) = cache.as_ref() {
-        if provider == "auto"
+        if effective_provider == "auto"
             && let Some(best) = endpoints.first()
         {
             return openrouter_pricing_from_model_pricing(
@@ -150,12 +160,34 @@ pub(crate) fn openrouter_route_pricing(
                 )),
             );
         }
-        if let Some(endpoint) = endpoints.iter().find(|ep| ep.provider_name == provider) {
+        if let Some(endpoint) = endpoints
+            .iter()
+            .find(|ep| ep.provider_name == effective_provider)
+        {
             return openrouter_pricing_from_model_pricing(
                 &endpoint.pricing,
                 RouteCostSource::OpenRouterEndpoint,
                 RouteCostConfidence::High,
-                Some(format!("OpenRouter endpoint pricing for {}", provider)),
+                Some(format!(
+                    "OpenRouter endpoint pricing for {}",
+                    effective_provider
+                )),
+            );
+        }
+        // A pinned endpoint we cannot match exactly still deserves a sane price
+        // rather than a silent fallback to the generic $15/$60 defaults: price
+        // the model's cheapest endpoint instead of refusing to price it.
+        if pinned.is_some()
+            && let Some(best) = endpoints.first()
+        {
+            return openrouter_pricing_from_model_pricing(
+                &best.pricing,
+                RouteCostSource::OpenRouterEndpoint,
+                RouteCostConfidence::High,
+                Some(format!(
+                    "OpenRouter pinned route {} fallback to {}",
+                    effective_provider, best.provider_name
+                )),
             );
         }
     }
@@ -299,6 +331,69 @@ mod tests {
     use super::*;
     use crate::env;
     use jcode_provider_core::{RouteBillingKind, RouteCostConfidence, RouteCostSource};
+
+    #[test]
+    fn openrouter_pinned_endpoint_pricing_strips_pin_and_uses_endpoint_price() {
+        let _guard = crate::storage::lock_test_env();
+        // The endpoint cache filename is namespaced and rooted at the real home
+        // dir, so use a unique namespace and clean it up afterwards.
+        let namespace = format!("test-pinned-{}", std::process::id());
+        let prev_ns = std::env::var_os("JCODE_OPENROUTER_CACHE_NAMESPACE");
+        env::set_var("JCODE_OPENROUTER_CACHE_NAMESPACE", &namespace);
+
+        let model = "deepseek/deepseek-v4-pro-0813";
+        let endpoints: Vec<jcode_provider_openrouter::EndpointInfo> = vec![
+            serde_json::from_value(serde_json::json!({
+                "provider_name": "DeepSeek",
+                "pricing": { "prompt": "0.00000066", "completion": "0.00000198" }
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "provider_name": "Sail Research",
+                "pricing": { "prompt": "0.00000132", "completion": "0.00000396" }
+            }))
+            .unwrap(),
+        ];
+        jcode_provider_openrouter::save_endpoints_disk_cache(model, &endpoints);
+
+        // Bare model id: price the auto route (first, cheapest endpoint).
+        let bare = openrouter_route_pricing(model, "auto");
+        assert_eq!(
+            bare.as_ref().and_then(|e| e.input_price_per_mtok_micros),
+            Some(660_000)
+        );
+
+        // Pinned model id: the `@Sail Research` suffix must be stripped so the
+        // pricing resolves at all, and the pinned endpoint's rate selected.
+        let pinned = metered_pricing_for_source_with_tier(
+            "openrouter",
+            &format!("{model}@Sail Research"),
+            None,
+        );
+        assert_eq!(
+            pinned.as_ref().and_then(|e| e.input_price_per_mtok_micros),
+            Some(1_320_000)
+        );
+        assert_eq!(
+            pinned.as_ref().and_then(|e| e.output_price_per_mtok_micros),
+            Some(3_960_000)
+        );
+
+        let path = dirs::home_dir()
+            .unwrap_or_default()
+            .join(".jcode")
+            .join("cache")
+            .join(format!(
+                "{}_endpoints_{}.json",
+                namespace,
+                model.replace('/', "__")
+            ));
+        let _ = std::fs::remove_file(&path);
+        match prev_ns {
+            Some(prev_ns) => env::set_var("JCODE_OPENROUTER_CACHE_NAMESPACE", prev_ns),
+            None => env::remove_var("JCODE_OPENROUTER_CACHE_NAMESPACE"),
+        }
+    }
 
     fn with_clean_provider_test_env<T>(f: impl FnOnce() -> T) -> T {
         let _guard = crate::storage::lock_test_env();
