@@ -666,6 +666,7 @@ pub struct ProviderRouting {
     pub preferred_max_latency: Option<u32>,
     pub max_price: Option<f64>,
     pub require_parameters: Option<bool>,
+    pub quantizations: Option<Vec<String>>,
 }
 
 impl Default for ProviderRouting {
@@ -678,6 +679,7 @@ impl Default for ProviderRouting {
             preferred_max_latency: None,
             max_price: None,
             require_parameters: None,
+            quantizations: None,
         }
     }
 }
@@ -690,6 +692,7 @@ impl ProviderRouting {
             && self.preferred_max_latency.is_none()
             && self.max_price.is_none()
             && self.require_parameters.is_none()
+            && self.quantizations.is_none()
             && self.allow_fallbacks
     }
 }
@@ -710,6 +713,30 @@ pub fn parse_provider_routing_from_env() -> ProviderRouting {
 
     if std::env::var("JCODE_OPENROUTER_NO_FALLBACK").is_ok() {
         routing.allow_fallbacks = false;
+    }
+
+    if let Ok(sort) = std::env::var("JCODE_OPENROUTER_SORT") {
+        let sort = sort.trim().to_string();
+        if !sort.is_empty() {
+            routing.sort = Some(sort);
+        }
+    }
+
+    if let Ok(max_price) = std::env::var("JCODE_OPENROUTER_MAX_PRICE")
+        && let Ok(parsed) = max_price.trim().parse::<f64>()
+    {
+        routing.max_price = Some(parsed);
+    }
+
+    if let Ok(quantizations) = std::env::var("JCODE_OPENROUTER_QUANTIZATIONS") {
+        let list: Vec<String> = quantizations
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            routing.quantizations = Some(list);
+        }
     }
 
     routing
@@ -821,6 +848,53 @@ mod tests {
         let (model, provider) = parse_model_spec("anthropic/claude-sonnet-4@auto");
         assert_eq!(model, "anthropic/claude-sonnet-4");
         assert!(provider.is_none());
+    }
+
+    #[test]
+    fn parse_provider_routing_from_env_reads_cost_controls() {
+        let saved = [
+            (
+                "JCODE_OPENROUTER_SORT",
+                std::env::var_os("JCODE_OPENROUTER_SORT"),
+            ),
+            (
+                "JCODE_OPENROUTER_MAX_PRICE",
+                std::env::var_os("JCODE_OPENROUTER_MAX_PRICE"),
+            ),
+            (
+                "JCODE_OPENROUTER_QUANTIZATIONS",
+                std::env::var_os("JCODE_OPENROUTER_QUANTIZATIONS"),
+            ),
+            (
+                "JCODE_OPENROUTER_PROVIDER",
+                std::env::var_os("JCODE_OPENROUTER_PROVIDER"),
+            ),
+            (
+                "JCODE_OPENROUTER_NO_FALLBACK",
+                std::env::var_os("JCODE_OPENROUTER_NO_FALLBACK"),
+            ),
+        ];
+
+        unsafe {
+            std::env::set_var("JCODE_OPENROUTER_SORT", "price");
+            std::env::set_var("JCODE_OPENROUTER_MAX_PRICE", "0.5");
+            std::env::set_var("JCODE_OPENROUTER_QUANTIZATIONS", " int4 , int8 ");
+        }
+
+        let routing = parse_provider_routing_from_env();
+        assert_eq!(routing.sort.as_deref(), Some("price"));
+        assert_eq!(routing.max_price, Some(0.5));
+        assert_eq!(
+            routing.quantizations,
+            Some(vec!["int4".to_string(), "int8".to_string()])
+        );
+
+        for (key, value) in saved {
+            match value {
+                Some(value) => unsafe { std::env::set_var(key, value) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+        }
     }
 
     #[test]
